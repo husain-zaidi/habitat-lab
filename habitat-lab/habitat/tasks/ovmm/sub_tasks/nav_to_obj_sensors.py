@@ -169,7 +169,7 @@ class MultiObjectSegmentationSensor(Sensor):
             ),
             low=np.iinfo(np.uint32).min,
             high=np.iinfo(np.uint32).max,
-            dtype=np.int32,
+            dtype=np.uint32,
         )
 
     def _loaded_object_categories(self, task: OVMMDynNavRLEnv):

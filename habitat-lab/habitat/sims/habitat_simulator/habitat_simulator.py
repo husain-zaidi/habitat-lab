@@ -213,7 +213,7 @@ class HabitatSimSemanticSensor(SemanticSensor, HabitatSimSensor):
             low=np.iinfo(np.uint32).min,
             high=np.iinfo(np.uint32).max,
             shape=(self.config.height, self.config.width, 1),
-            dtype=np.int32,
+            dtype=np.uint32,
         )
 
     def get_observation(
