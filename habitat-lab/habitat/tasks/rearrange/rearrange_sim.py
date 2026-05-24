@@ -53,6 +53,20 @@ from habitat.tasks.rearrange.utils import (
     rearrange_collision,
     rearrange_logger,
 )
+
+
+def _to_magnum_transform(raw_transform, obj_handle: str) -> mn.Matrix4:
+    transform = np.asarray(raw_transform, dtype=np.float32)
+    # Older serialized episodes stored transforms transposed, but newer
+    # datasets already keep translation in the last column. Support both
+    # layouts so object placement remains correct across Habitat versions.
+    if np.allclose(transform[3], [0.0, 0.0, 0.0, 1.0], atol=1e-5):
+        return mn.Matrix4(transform)
+    if np.allclose(transform[:, 3], [0.0, 0.0, 0.0, 1.0], atol=1e-5):
+        return mn.Matrix4(transform.T)
+    raise ValueError(
+        f"Unexpected rigid object transform layout for {obj_handle}: {transform}"
+    )
 from habitat_sim.logging import logger
 from habitat_sim.nav import NavMeshSettings
 from habitat_sim.physics import CollisionGroups, JointMotorSettings, MotionType
@@ -496,8 +510,8 @@ class RearrangeSim(HabitatSim):
     def _setup_targets(self, ep_info):
         self._targets = {}
         for target_handle, transform in ep_info.targets.items():
-            self._targets[target_handle] = mn.Matrix4(
-                [[transform[j][i] for j in range(4)] for i in range(4)]
+            self._targets[target_handle] = _to_magnum_transform(
+                transform, target_handle
             )
 
     @add_perf_timing_func()
@@ -512,45 +526,43 @@ class RearrangeSim(HabitatSim):
                 f"[WARNING] Not using the navmesh supplied with the episode dataset. Will use default navmesh in data/ folder: {navmesh_path} for episode: {ep_info.episode_id}"
             )
         
-        # Some ep ids causing navmehs error so we recompute the navmesh for them
-        # if ep_info.scene_id in self._scenes_to_recompute_navmesh:
-        #     core_logger.info(f"Detected Error Episode ID: {ep_info.episode_id} ----> Setting navmesh path to empty string")
-        #     base_dir = self._recompute_navmesh_temp_dir
-        #     navmesh_path = osp.join(base_dir, "navmeshes", scene_name + ".navmesh")
+        # Some scenes have known bad cached navmeshes, so recompute those only.
+        if ep_info.scene_id in self._scenes_to_recompute_navmesh:
+            core_logger.info(
+                f"Forcefully recomputing navmesh for episode ID: {ep_info.episode_id}"
+            )
+            base_dir = self._recompute_navmesh_temp_dir
+            navmesh_path = osp.join(base_dir, "navmeshes", scene_name + ".navmesh")
 
-        # if osp.exists(navmesh_path) and ep_info.scene_id not in self._scenes_to_recompute_navmesh:
-        #     self.pathfinder.load_nav_mesh(navmesh_path)
-        #     logger.info(f"Loaded navmesh from {navmesh_path}")
-        # else:
-        #     if ep_info.scene_id in self._scenes_to_recompute_navmesh:
-        #         core_logger.info(
-        #             f"[WARNING] Forcefully recomputing navmesh for episode ID: {ep_info.episode_id}"
-        #         )
-        #     else:
-        #         logger.warning(
-        #             f"[WARNING] Requested navmesh to load from {navmesh_path} does not exist. Recomputing from configured values and caching."
-        #         )
-        
-        # We just recompute the navmesh for all scenes on-the-fly
-        navmesh_settings = NavMeshSettings()
-        navmesh_settings.set_defaults()
-
-        agent_config = None
-        if hasattr(self.habitat_config.agents, "agent_0"):
-            agent_config = self.habitat_config.agents.agent_0
-        elif hasattr(self.habitat_config.agents, "main_agent"):
-            agent_config = self.habitat_config.agents.main_agent
+        if osp.exists(navmesh_path) and ep_info.scene_id not in self._scenes_to_recompute_navmesh:
+            self.pathfinder.load_nav_mesh(navmesh_path)
+            logger.info(f"Loaded navmesh from {navmesh_path}")
         else:
-            raise ValueError(f"Cannot find agent parameters.")
-        navmesh_settings.agent_radius = agent_config.radius
-        navmesh_settings.agent_height = agent_config.height
-        navmesh_settings.agent_max_climb = agent_config.max_climb
-        navmesh_settings.agent_max_slope = agent_config.max_slope
-        navmesh_settings.include_static_objects = True
-        self.recompute_navmesh(self.pathfinder, navmesh_settings)
-        
-        os.makedirs(osp.dirname(navmesh_path), exist_ok=True)
-        self.pathfinder.save_nav_mesh(navmesh_path)
+            if ep_info.scene_id not in self._scenes_to_recompute_navmesh:
+                logger.warning(
+                    f"Requested navmesh to load from {navmesh_path} does not exist. "
+                    "Recomputing from configured values and caching."
+                )
+
+            navmesh_settings = NavMeshSettings()
+            navmesh_settings.set_defaults()
+
+            agent_config = None
+            if hasattr(self.habitat_config.agents, "agent_0"):
+                agent_config = self.habitat_config.agents.agent_0
+            elif hasattr(self.habitat_config.agents, "main_agent"):
+                agent_config = self.habitat_config.agents.main_agent
+            else:
+                raise ValueError(f"Cannot find agent parameters.")
+            navmesh_settings.agent_radius = agent_config.radius
+            navmesh_settings.agent_height = agent_config.height
+            navmesh_settings.agent_max_climb = agent_config.max_climb
+            navmesh_settings.agent_max_slope = agent_config.max_slope
+            navmesh_settings.include_static_objects = True
+            self.recompute_navmesh(self.pathfinder, navmesh_settings)
+
+            os.makedirs(osp.dirname(navmesh_path), exist_ok=True)
+            self.pathfinder.save_nav_mesh(navmesh_path)
 
         # NOTE: allowing indoor islands only
         self._largest_indoor_island_idx = get_largest_island_index(
@@ -659,6 +671,7 @@ class RearrangeSim(HabitatSim):
         # Load clutter objects:
         rom = self.get_rigid_object_manager()
         obj_counts: Dict[str, int] = defaultdict(int)
+        loaded_obj_transforms = []
 
         self._handle_to_object_id = {}
         if should_add_objects:
@@ -695,10 +708,7 @@ class RearrangeSim(HabitatSim):
                 ro = rom.get_object_by_id(self._scene_obj_ids[i])
             self.add_perf_timing("create_asset", t_start)
 
-            # The saved matrices need to be flipped when reloading.
-            ro.transformation = mn.Matrix4(
-                [[transform[j][i] for j in range(4)] for i in range(4)]
-            )
+            ro.transformation = _to_magnum_transform(transform, obj_handle)
             ro.angular_velocity = mn.Vector3.zero_init()
             ro.linear_velocity = mn.Vector3.zero_init()
 
@@ -718,6 +728,7 @@ class RearrangeSim(HabitatSim):
                 self._handle_to_object_id[ref_handle] = rel_idx
 
             obj_counts[obj_handle] += 1
+            loaded_obj_transforms.append((other_obj_handle, transform, obj_handle))
 
         if new_scene:
             self._receptacles = self._create_recep_info(
@@ -734,6 +745,15 @@ class RearrangeSim(HabitatSim):
                     for motor_id in ao.existing_joint_motor_ids:
                         ao.remove_joint_motor(motor_id)
                 self.art_objs.append(ao)
+
+        # Re-apply the episode transforms after all rigid objects are present.
+        # Freshly added objects can lose their initial transform during the rest
+        # of the load path, while a second pass is stable.
+        for rigid_handle, transform, obj_handle in loaded_obj_transforms:
+            ro = rom.get_object_by_handle(rigid_handle)
+            ro.transformation = _to_magnum_transform(transform, obj_handle)
+            ro.angular_velocity = mn.Vector3.zero_init()
+            ro.linear_velocity = mn.Vector3.zero_init()
 
     def _create_recep_info(
         self, scene_id: str, ignore_handles: List[str]
